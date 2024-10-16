@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+/rete-feature-extracter/build/
+/dataset/chain_data/
+/.venv-ranker/
+/.ranker-cache/
+/Rete-Trident/models/*
+!/Rete-Trident/models/codebert-chains/

@@ -1,5 +1,10 @@
 # Trident :trident: :rocket:
 
+This directory contains the Trident synthesizer and examples. For Rete template
+search, use `--templates` with `--model` to supply a trained ranker directory or
+a JSON probability table. The [example probability file](tests/probabilities.example.json)
+contains synthetic values for testing the search algorithm.
+
 Build and run a container:
 
     docker build -t rtrident .
@@ -31,13 +36,135 @@ To verify a given patch, run the following command:
 
     python3.6 /path/to/synthesis.py --tests <ASSERTION_SMT_FILE>:<KLEE_OUTPUT_DIR> ... \
                                     --components <COMPONENT_SMT_FILE> ... \
-                                    --verify <LOCATION ID>:<PATCH_FILE> ...
-                                    --templates <Template_Path>
-                                    --depth <int>
-                                    --model <model>
-                                    --theta <int>
+                                    --verify <LOCATION_ID>:<PATCH_FILE> ...
 
-If the template path is specified then the synthesizer uses Rete's Plastic surgery based synthesis using the templates extracted from the codebase. If the path is not mentioned synthesizer defaults to naive enumeration.
+To generate patches with Rete's template search, run:
+
+    python3 /path/to/synthesis.py --tests <ASSERTION_SMT_FILE>:<KLEE_OUTPUT_DIR> ... \
+                                    --components <COMPONENT_SMT_FILE> ... \
+                                    --templates <TEMPLATE_JSON_FILE> ... \
+                                    --model <RANKER_DIRECTORY_OR_JSON_FILE> \
+                                    --depth <int> --theta <float>
+
+Template search uses the ranker to score variables at each hole. The JSON export accepts a `default` object mapping
+variable names to probabilities and optional `contexts` keyed by rendered template
+code or `template_code@hole/path`. The paper uses at most 20 starting templates
+and 30 candidate variables per hole; `--template-budget` adds an optional total
+search cap.
+
+## Using the trained ranker
+
+From the repository root, install [Git LFS](https://git-lfs.com/) and use Python 3.12.
+PyTorch uses CUDA when available and also supports CPU execution.
+
+    git lfs pull
+    python3.12 -m venv .venv-ranker
+    .venv-ranker/bin/pip install -r Rete-Trident/requirements-ranker.txt
+    .venv-ranker/bin/python -m unittest discover -s Rete-Trident/tests -p 'test_*.py'
+
+The [checkpoint directory](models/codebert-chains/) contains the CodeBERT weights,
+tokenizer, learned chain scorer, and evaluation results. Use the directory with
+`--templates` and pass the C source path and one-based repair line to
+`--source-context` to enable conditional definition-use analysis.
+
+    .venv-ranker/bin/python Rete-Trident/main/synthesis.py \
+        --tests assertion.smt2:klee-output --components Rete-Trident/components/addition.smt2 \
+        --templates template.json --model Rete-Trident/models/codebert-chains \
+        --source-context file.c:42 --depth 2
+
+The [held-out results](models/codebert-chains/benchmark.json) record the file
+lists and metrics from the pinned C snapshots. On the 3,037 Wireshark uses with
+at least 100 type-matched candidates, the average fraction searched was 1.94%.
+Across all 42,251 Wireshark uses it was 56.0%. The ranker averages the correct
+variable's one-based rank divided by the number of candidates at each hole.
+
+To re-evaluate the packaged checkpoint, run these commands from the repository root.
+
+    .venv-ranker/bin/python Scripts/prepare_ranker_data.py
+    .venv-ranker/bin/python Rete-Trident/main/benchmark_ranker.py \
+        --model Rete-Trident/models/codebert-chains \
+        --wireshark .ranker-cache/wireshark-8c811459b3eaaa76f769fbeef93f252c1125dea6 \
+        --coreutils .ranker-cache/coreutils-2a809125299261db9db9b97e93b5885223c6e9d3 \
+        --output .ranker-cache/benchmark.json
+
+## Training the variable ranker
+
+To train from the pinned CodeBERT starting point, run these commands from the
+repository root. Each training run writes to a new directory.
+
+    .venv-ranker/bin/python Scripts/prepare_ranker_data.py --pretrained
+    .venv-ranker/bin/python Rete-Trident/main/train_ranker.py \
+        --base .ranker-cache/codebert-base-mlm \
+        --output Rete-Trident/models/codebert-ranker
+
+The trainer starts from `microsoft/codebert-base-mlm`. Use `--base` to point to a
+local copy of the pretrained model. It masks individual variable uses in Coreutils
+C expressions and trains the last four RoBERTa layers and a scoring head to rank
+local variables and parameters. The trainer splits by source file, selects the
+checkpoint with the lowest validation search fraction, and records the splits and test
+metrics in `metrics.json`. Top-1 and top-3 measure how often the original variable
+appears among the first one or three candidates.
+
+Pass `--model Rete-Trident/models/codebert-ranker` to `synthesis.py` with `--templates`.
+The checkpoint and tokenizer load locally. Use a new output directory for each run.
+
+### Training with the bundled libraries and source context
+
+The extended run starts from the first checkpoint and fine-tunes all 12 layers.
+It adds the C files in `gl/lib`, `gnulib/lib`, and `gnulib/tests` to training
+and keeps the original validation and test files. The context scorer learns
+from the model scores, scope, declarations, uses, and enclosing conditions.
+
+    .venv-ranker/bin/python Rete-Trident/main/train_ranker.py \
+        --base Rete-Trident/models/codebert-ranker \
+        --output Rete-Trident/models/codebert-extended \
+        --extended --layers 12 --epochs 4 --batch-size 40 --learning-rate 1.5e-5
+    .venv-ranker/bin/python Rete-Trident/main/train_context.py \
+        --model Rete-Trident/models/codebert-extended
+
+For synthesis, use `--model Rete-Trident/models/codebert-extended` with
+`--source-context path/to/file.c:42` to rank candidates using the surrounding
+function at line 42. The context scorer excludes the expression at that location.
+Omit `--source-context` to rank from the template alone.
+
+The trainer selects the checkpoint with the lowest average fraction searched on
+validation. For a variable ranked third among ten candidates, the fraction is
+0.3. See `context_metrics.json` for the held-out comparison. The separate
+`benchmark_ranker.py` command evaluates the C snapshots named in
+`Dataset-Information/C_dataset_info.txt`. It matches visible declarations by
+type spelling and pointer depth and uses a seeded sample of Wireshark files.
+
+### Fine-tuning on conditional definition-use chains
+
+The chain ranker follows control flow within a C function to find definitions
+that reach a hole. It tracks direct assignments, uses, and the conditions around
+them. The analysis treats each statement as a unit and approximates pointer writes
+and function calls through their explicit variable references.
+
+The first stage scores every candidate using those chains. CodeBERT then scores
+the first 16 using a masked expression interleaved with nearby statements and
+conditions. The model combines both scores and retains the full candidate list.
+Validation determines the checkpoint and the weight of the neural scores.
+
+Use the extended checkpoint to train a separate chain ranker.
+
+    .venv-ranker/bin/python Rete-Trident/main/train_chains.py \
+        --base Rete-Trident/models/codebert-extended \
+        --wireshark .ranker-cache/wireshark-8c811459b3eaaa76f769fbeef93f252c1125dea6 \
+        --output Rete-Trident/models/codebert-chains-run
+    .venv-ranker/bin/python Rete-Trident/main/benchmark_ranker.py \
+        --model Rete-Trident/models/codebert-chains-run \
+        --wireshark .ranker-cache/wireshark-8c811459b3eaaa76f769fbeef93f252c1125dea6 \
+        --coreutils .ranker-cache/coreutils-2a809125299261db9db9b97e93b5885223c6e9d3
+
+The training script reads the packaged benchmark's file list to reserve its
+64 Wireshark files. The new `benchmark.json` reports the same typed candidate
+sets, including a separate result for lists of at least 100 candidates.
+Use `--model Rete-Trident/models/codebert-chains --source-context file.c:42`
+with `--templates` to apply the chain ranker in Trident.
+
+## Component files
+
 The names of some files are important: the names of component files are components IDs, the names of assertion files are test IDs.
 
 Patch file can be either an SMT file with patch semantics (same as components without holes), or JSON file that describes a tree of components and a valuation of constants. Here is an example of such JSON file:
